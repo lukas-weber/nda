@@ -522,3 +522,185 @@ TEST(NDA, CUTENSORContract) {
   test_contract<std::complex<float>>();
   test_contract<std::complex<double>>();
 }
+
+// Check the statistics of the cuTENSOR plan cache.
+void expect_plan_cache_stats(std::size_t size, std::size_t hits, std::size_t misses) {
+  auto stats = nda::tensor::device::get_plan_cache_stats();
+  EXPECT_EQ(stats.size, size);
+  EXPECT_EQ(stats.hits, hits);
+  EXPECT_EQ(stats.misses, misses);
+}
+
+// Test that the plan cache reuses plans for operations with identical descriptors.
+TEST(NDA, CUTENSORPlanCacheReuse) {
+  using namespace nda::tensor;
+  using T = double;
+  device::clear_plan_cache();
+
+  // matrix-vector multiplication: D_i = A_ij * B_j
+  auto A_h  = nda::matrix<T>::rand({4, 5});
+  auto B_h  = nda::vector<T>::rand({6});
+  auto A1_d = nda::to_device(A_h);
+  auto A2_d = nda::to_device(nda::make_regular(2.0 * A_h));
+  auto B_d  = nda::to_device(B_h);
+  auto D_d  = nda::to_device(nda::vector<T>::zeros({4}));
+  auto B1_h = nda::make_regular(B_h(nda::range(0, 5)));
+  auto B1_d = nda::to_device(B1_h);
+
+  // first call creates the plan
+  device::contract(T{1}, A1_d, "ij", B1_d, "j", T{0}, D_d, "i", D_d);
+  EXPECT_ARRAY_NEAR(nda::to_host(D_d), nda::make_regular(A_h * B1_h), fp_tol<T>);
+  expect_plan_cache_stats(1, 0, 1);
+
+  // same shapes and alignment but different buffers reuse the plan
+  device::contract(T{1}, A2_d, "ij", B1_d, "j", T{0}, D_d, "i", D_d);
+  EXPECT_ARRAY_NEAR(nda::to_host(D_d), nda::make_regular(2.0 * A_h * B1_h), fp_tol<T>);
+  expect_plan_cache_stats(1, 1, 1);
+
+  // a misaligned view with the same shape needs a new plan
+  auto B2_d = B_d(nda::range(1, 6));
+  auto B2_h = nda::make_regular(B_h(nda::range(1, 6)));
+  device::contract(T{1}, A1_d, "ij", B2_d, "j", T{0}, D_d, "i", D_d);
+  EXPECT_ARRAY_NEAR(nda::to_host(D_d), nda::make_regular(A_h * B2_h), fp_tol<T>);
+  expect_plan_cache_stats(2, 1, 2);
+
+  // a different shape needs a new plan
+  auto A3_h = nda::matrix<T>::rand({3, 5});
+  auto A3_d = nda::to_device(A3_h);
+  auto D3_d = nda::to_device(nda::vector<T>::zeros({3}));
+  device::contract(T{1}, A3_d, "ij", B1_d, "j", T{0}, D3_d, "i", D3_d);
+  EXPECT_ARRAY_NEAR(nda::to_host(D3_d), nda::make_regular(A3_h * B1_h), fp_tol<T>);
+  expect_plan_cache_stats(3, 1, 3);
+
+  device::clear_plan_cache();
+  expect_plan_cache_stats(0, 0, 0);
+}
+
+// Test the LRU eviction and the capacity of the plan cache.
+TEST(NDA, CUTENSORPlanCacheLRU) {
+  using namespace nda::tensor;
+  using T = double;
+  device::clear_plan_cache();
+  auto const old_capacity = device::get_plan_cache_capacity();
+  EXPECT_EQ(old_capacity, device::default_plan_cache_capacity);
+
+  // transpose: B_ji = A_ij
+  auto run_transpose = [](long m, long n) {
+    auto A_h = nda::array<T, 2>::rand({m, n});
+    auto A_d = nda::to_device(A_h);
+    auto B_d = nda::to_device(nda::array<T, 2>::zeros({n, m}));
+    device::permute(T{1}, A_d, "ij", B_d, "ji");
+    EXPECT_ARRAY_EQ(nda::to_host(B_d), nda::transpose(A_h));
+  };
+
+  // the first plan is evicted when the third one is inserted
+  device::set_plan_cache_capacity(2);
+  run_transpose(2, 3);
+  run_transpose(3, 4);
+  run_transpose(4, 5);
+  expect_plan_cache_stats(2, 0, 3);
+
+  // the first plan has to be recreated (evicts the second one), the third one is still cached
+  run_transpose(2, 3);
+  expect_plan_cache_stats(2, 0, 4);
+  run_transpose(4, 5);
+  expect_plan_cache_stats(2, 1, 4);
+  run_transpose(3, 4);
+  expect_plan_cache_stats(2, 1, 5);
+
+  // shrinking the cache evicts the least recently used plans
+  device::set_plan_cache_capacity(1);
+  expect_plan_cache_stats(1, 1, 5);
+  run_transpose(3, 4);
+  expect_plan_cache_stats(1, 2, 5);
+
+  // capacity 0 disables the cache
+  device::set_plan_cache_capacity(0);
+  expect_plan_cache_stats(0, 2, 5);
+  run_transpose(3, 4);
+  run_transpose(3, 4);
+  expect_plan_cache_stats(0, 2, 7);
+
+  device::set_plan_cache_capacity(old_capacity);
+  device::clear_plan_cache();
+}
+
+// Test the optional properties of the cuTENSOR operations.
+template <typename T>
+void test_properties() {
+  using namespace nda::tensor;
+  device::clear_plan_cache();
+
+  // contraction D_ik = A_ij * B_jk, reduction r_i = sum_j A_ij and permutation P_ji = A_ij
+  auto A_h   = nda::matrix<T>::rand({8, 6});
+  auto B_h   = nda::matrix<T>::rand({6, 7});
+  auto A_d   = nda::to_device(A_h);
+  auto B_d   = nda::to_device(B_h);
+  auto D_d   = nda::to_device(nda::matrix<T>::zeros({8, 7}));
+  auto r_d   = nda::to_device(nda::vector<T>::zeros({8}));
+  auto P_d   = nda::to_device(nda::matrix<T>::zeros({6, 8}));
+  auto exp_D = nda::make_regular(A_h * B_h);
+  auto exp_r = nda::vector<T>(8);
+  for (auto i : nda::range(8)) { exp_r(i) = nda::sum(A_h(i, nda::range::all)); }
+
+  // the compute descriptor and the JIT mode are only applied to the contraction
+  auto check = [&](device::properties const &props, double tol) {
+    auto props_other    = props;
+    props_other.compute = device::compute_desc::DEFAULT;
+    props_other.jit     = device::jit_mode::NONE;
+    if (props.stream != nullptr) cudaDeviceSynchronize();
+    device::contract(T{1}, A_d, "ij", B_d, "jk", T{0}, D_d, "ik", D_d, props);
+    device::reduce(T{1}, A_d, "ij", T{0}, r_d, "i", r_d, binary_op::SUM, props_other);
+    device::permute(T{1}, A_d, "ij", P_d, "ji", props_other);
+    if (props.stream != nullptr) { ASSERT_EQ(cudaStreamSynchronize(props.stream), cudaSuccess); }
+    EXPECT_ARRAY_NEAR(nda::to_host(D_d), exp_D, tol);
+    EXPECT_ARRAY_NEAR(nda::to_host(r_d), exp_r, tol);
+    EXPECT_ARRAY_EQ(nda::to_host(P_d), nda::transpose(A_h));
+  };
+
+  // default properties
+  check({}, fp_tol<T>);
+
+  // incremental autotuning: the first calls try different kernels, the later ones use the fastest
+  for (int i = 0; i < 6; ++i) { check({.autotune = device::autotune_mode::INCREMENTAL, .incremental_count = 3}, fp_tol<T>); }
+
+  // just-in-time compilation (requires compute capability 8.0 or newer)
+  int dev = 0, major = 0;
+  ASSERT_EQ(cudaGetDevice(&dev), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), cudaSuccess);
+  if (major >= 8) {
+    check({.jit = device::jit_mode::DEFAULT}, fp_tol<T>);
+    check({.jit = device::jit_mode::DEFAULT}, fp_tol<T>);
+  }
+
+  // workspace preferences and limit
+  check({.workspace = device::workspace_pref::MIN}, fp_tol<T>);
+  check({.workspace = device::workspace_pref::MAX}, fp_tol<T>);
+  check({.workspace_limit = 1 << 20}, fp_tol<T>);
+
+  // compute descriptors with a reduced precision
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, std::complex<float>>) {
+    check({.compute = device::compute_desc::TF32X3}, fp_tol<T> * 10);
+  } else if constexpr (std::is_same_v<T, double>) {
+    check({.compute = device::compute_desc::F32}, fp_tol<float> * 10);
+  }
+
+  // non-blocking stream without synchronization after each call
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  auto const old_sync = device::get_synchronization();
+  device::set_synchronization(false);
+  check({.stream = stream}, fp_tol<T>);
+  check({.autotune = device::autotune_mode::INCREMENTAL, .stream = stream}, fp_tol<T>);
+  device::set_synchronization(old_sync);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+
+  device::clear_plan_cache();
+}
+
+TEST(NDA, CUTENSORProperties) {
+  test_properties<float>();
+  test_properties<double>();
+  test_properties<std::complex<float>>();
+  test_properties<std::complex<double>>();
+}

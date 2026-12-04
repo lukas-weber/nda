@@ -66,6 +66,7 @@ Find below an itemized list of changes in this release.
 * Add a new `nda::tensor` subsystem (`c++/nda/tensor/`) with generic tensor operations: assign, add, contract, dot, elementwise (binary), elementwise trinary, set, scale and reduce
 * Add a CPU backend through a TBLIS interface (set, scale, reduce, dot, add, mult)
 * Add a GPU backend through a cuTENSOR interface (permute, binary/trinary elementwise, reduce, contract)
+* Cache cuTENSOR execution plans in a per-thread LRU cache and add optional `nda::tensor::device::properties` (autotuning, JIT, workspace preference/limit, compute descriptor, CUDA stream) to the cuTENSOR interface
 * Add tensor tools and helper functions for tensor string indices
 * Add `TblisSupport` and `CutensorSupport` CMake build options (off by default)
 * Add basic documentation and a CPU tensor example
